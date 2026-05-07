@@ -1,70 +1,105 @@
 import os
-import csv
-import json
+import shutil
+import tempfile
 import pandas as pd
 import numpy as np
 from datetime import datetime
 
-DATA_DIR = "data"
+DATA_DIR   = "data"
 MASTER_LOG = os.path.join(DATA_DIR, "master_log.csv")
 MASTER_LOG_COLUMNS = [
     "session_id", "patient_name", "clinician_name",
-    "timestamp", "test_type", "audio_file", "features_file", "duration_sec"
+    "timestamp", "test_type", "audio_file", "features_file", "duration_sec",
 ]
 
 
 def ensure_data_dir():
     os.makedirs(DATA_DIR, exist_ok=True)
     if not os.path.exists(MASTER_LOG):
-        df = pd.DataFrame(columns=MASTER_LOG_COLUMNS)
-        df.to_csv(MASTER_LOG, index=False)
+        pd.DataFrame(columns=MASTER_LOG_COLUMNS).to_csv(MASTER_LOG, index=False)
 
 
 def save_features(features: dict, session_id: str, test_type: str) -> str:
     """Save features dictionary to CSV and return filepath."""
     ensure_data_dir()
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    timestamp    = datetime.now().strftime("%Y%m%d_%H%M%S")
     safe_session = session_id.replace(":", "-").replace("/", "-")
-    filename = f"{safe_session}_{test_type}_features_{timestamp}.csv"
-    filepath = os.path.join(DATA_DIR, filename)
+    filename     = f"{safe_session}_{test_type}_features_{timestamp}.csv"
+    filepath     = os.path.join(DATA_DIR, filename)
 
-    # Convert NaN to empty string for CSV
-    clean_features = {}
-    for k, v in features.items():
-        if isinstance(v, float) and np.isnan(v):
-            clean_features[k] = ""
-        else:
-            clean_features[k] = v
-
-    df = pd.DataFrame([clean_features])
-    df.to_csv(filepath, index=False)
+    clean = {
+        k: ("" if isinstance(v, float) and np.isnan(v) else v)
+        for k, v in features.items()
+    }
+    pd.DataFrame([clean]).to_csv(filepath, index=False)
     return filepath
 
 
 def log_session(session_id: str, patient_name: str, clinician_name: str,
                 test_type: str, audio_file: str, features_file: str,
-                duration_sec: float):
-    """Append session record to master log CSV."""
+                duration_sec: float) -> None:
+    """
+    Append a session record to master_log.csv using an atomic read-modify-write.
+
+    Why atomic?
+    -----------
+    The old code opened the file in "append" mode and wrote directly.
+    If the process crashed mid-write the CSV could be left with a
+    partial row, corrupting every subsequent pandas.read_csv() call and
+    making the entire history unreadable.
+
+    This implementation:
+      1. Reads the existing log (or starts fresh if absent/corrupt).
+      2. Appends the new row in memory.
+      3. Writes to a temporary file in the same directory.
+      4. Atomically replaces the old log with the temp file (os.replace).
+    Steps 3-4 are atomic on all major OS / filesystems: readers always
+    see either the old complete file or the new complete file, never a
+    partial write.
+    """
     ensure_data_dir()
-    timestamp = datetime.now().isoformat()
 
-    row = {
-        "session_id": session_id,
-        "patient_name": patient_name,
+    new_row = pd.DataFrame([{
+        "session_id":    session_id,
+        "patient_name":  patient_name,
         "clinician_name": clinician_name,
-        "timestamp": timestamp,
-        "test_type": test_type,
-        "audio_file": audio_file,
+        "timestamp":     datetime.now().isoformat(),
+        "test_type":     test_type,
+        "audio_file":    audio_file,
         "features_file": features_file,
-        "duration_sec": round(duration_sec, 3)
-    }
+        "duration_sec":  round(duration_sec, 3),
+    }])
 
-    file_exists = os.path.exists(MASTER_LOG)
-    with open(MASTER_LOG, "a", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=MASTER_LOG_COLUMNS)
-        if not file_exists:
-            writer.writeheader()
-        writer.writerow(row)
+    # 1. Load existing log (tolerate corruption gracefully)
+    if os.path.exists(MASTER_LOG):
+        try:
+            existing = pd.read_csv(MASTER_LOG)
+            # Ensure all expected columns are present
+            for col in MASTER_LOG_COLUMNS:
+                if col not in existing.columns:
+                    existing[col] = ""
+        except Exception:
+            existing = pd.DataFrame(columns=MASTER_LOG_COLUMNS)
+    else:
+        existing = pd.DataFrame(columns=MASTER_LOG_COLUMNS)
+
+    # 2. Append in memory
+    combined = pd.concat([existing, new_row], ignore_index=True)[MASTER_LOG_COLUMNS]
+
+    # 3. Write to a temp file in the same directory (same filesystem = atomic rename)
+    tmp_fd, tmp_path = tempfile.mkstemp(dir=DATA_DIR, suffix=".csv.tmp")
+    try:
+        os.close(tmp_fd)
+        combined.to_csv(tmp_path, index=False)
+        # 4. Atomic replace
+        os.replace(tmp_path, MASTER_LOG)
+    except Exception:
+        # Clean up temp file if something went wrong
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def load_master_log() -> pd.DataFrame:
@@ -76,7 +111,6 @@ def load_master_log() -> pd.DataFrame:
         df = pd.read_csv(MASTER_LOG)
         if df.empty:
             return pd.DataFrame(columns=MASTER_LOG_COLUMNS)
-        # Parse timestamp
         if "timestamp" in df.columns:
             df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
         return df.sort_values("timestamp", ascending=False).reset_index(drop=True)
@@ -89,8 +123,7 @@ def load_features_file(filepath: str) -> pd.DataFrame:
     if not os.path.exists(filepath):
         return pd.DataFrame()
     try:
-        df = pd.read_csv(filepath)
-        return df
+        return pd.read_csv(filepath)
     except Exception:
         return pd.DataFrame()
 
@@ -106,47 +139,41 @@ def get_all_patient_names() -> list:
 def features_to_display_df(features: dict) -> pd.DataFrame:
     """Convert features dict to a display-friendly DataFrame."""
     rows = []
-    for feature_name, value in features.items():
+    for name, value in features.items():
         if isinstance(value, float):
             if np.isnan(value):
-                formatted = "N/A"
+                fmt = "N/A"
             elif abs(value) > 1000:
-                formatted = f"{value:,.1f}"
+                fmt = f"{value:,.1f}"
             elif abs(value) < 0.001 and value != 0:
-                formatted = f"{value:.4e}"
+                fmt = f"{value:.4e}"
             else:
-                formatted = f"{value:.4f}"
+                fmt = f"{value:.4f}"
         elif isinstance(value, int):
-            formatted = str(value)
+            fmt = str(value)
         elif value == "" or value is None:
-            formatted = "N/A"
+            fmt = "N/A"
         else:
-            formatted = str(value)
-
-        rows.append({
-            "Feature": feature_name,
-            "Value": formatted
-        })
-
+            fmt = str(value)
+        rows.append({"Feature": name, "Value": fmt})
     return pd.DataFrame(rows)
 
 
 def export_session_csv(session_id: str, patient_name: str, clinician_name: str,
                        test_type: str, features: dict) -> str:
     """Build a complete export CSV string with metadata."""
-    lines = []
-    lines.append("# Arc AI Labs Private Limited - Voice Vitals Analyzer")
-    lines.append(f"# Export Date: {datetime.now().isoformat()}")
-    lines.append(f"# Session ID: {session_id}")
-    lines.append(f"# Patient Name: {patient_name}")
-    lines.append(f"# Clinician Name: {clinician_name}")
-    lines.append(f"# Test Type: {test_type}")
-    lines.append("# DISCLAIMER: Research tool only. Not for clinical diagnosis.")
-    lines.append("")
-    lines.append("Feature,Value")
+    lines = [
+        "# Arc AI Labs Private Limited - Voice Vitals Analyzer",
+        f"# Export Date: {datetime.now().isoformat()}",
+        f"# Session ID: {session_id}",
+        f"# Patient Name: {patient_name}",
+        f"# Clinician Name: {clinician_name}",
+        f"# Test Type: {test_type}",
+        "# DISCLAIMER: Research tool only. Not for clinical diagnosis.",
+        "",
+        "Feature,Value",
+    ]
     for k, v in features.items():
-        if isinstance(v, float) and np.isnan(v):
-            lines.append(f"{k},N/A")
-        else:
-            lines.append(f"{k},{v}")
+        val = "N/A" if (isinstance(v, float) and np.isnan(v)) else v
+        lines.append(f"{k},{val}")
     return "\n".join(lines)

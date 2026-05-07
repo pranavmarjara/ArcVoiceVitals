@@ -87,6 +87,23 @@ html, body, [class*="css"] {
 }
 [data-testid="stSidebar"] .stRadio label:hover { background: #F5F5F7 !important; }
 
+
+/* Always show sidebar collapse/expand toggle */
+[data-testid="collapsedControl"] {
+    display: flex !important;
+    visibility: visible !important;
+    opacity: 1 !important;
+    background: #FFFFFF !important;
+    border: 1px solid #E5E5EA !important;
+    border-radius: 0 8px 8px 0 !important;
+    box-shadow: 2px 0 8px rgba(0,0,0,0.06) !important;
+    color: #1D1D1F !important;
+}
+[data-testid="collapsedControl"]:hover {
+    background: #F5F5F7 !important;
+}
+            
+                        
 /* ── Buttons ── */
 .stButton > button {
     background: #007AFF !important; color: #FFFFFF !important;
